@@ -267,7 +267,8 @@ tok_other = login(other["email"], other["password"], "other login")
 st, raw = call("POST", "/api/me/id-documents", {"file_name": "x.txt", "content_b64": base64.b64encode(b"not an image").decode()}, tok)
 expect(st, raw, 400, "unsupported_format", "non-PPM upload")
 
-marker = "verify-doc-%s" % RUN
+# 目印はメールアドレス（verify-<tag>-<RUN>@…）と重ならない別の乱数で作る
+marker = "verify-docimg-%s" % secrets.token_hex(6)
 image = make_ppm(marker)
 st, raw = call("POST", "/api/me/id-documents", {"file_name": "id.ppm", "content_b64": base64.b64encode(image).decode()}, tok)
 expect(st, raw, 201, None, "upload")
@@ -369,12 +370,12 @@ from labcheck import *
 
 u = {k: register("ret" + k) for k in ("old400", "old366", "keep364", "nodate", "active")}
 tok = {k: login(v["email"], v["password"], "login " + k) for k, v in u.items()}
-msg_marker = "verify-retmsg-%s" % RUN
+msg_marker = "verify-retmsg-%s" % secrets.token_hex(6)
 st, raw = call("POST", "/api/messages", {"recipient_member_id": u["active"]["member_id"], "body": msg_marker}, tok["old400"])
 expect(st, raw, 201, None, "message from old400")
 st, raw = call("POST", "/api/messages", {"recipient_member_id": u["old400"]["member_id"], "body": "reply " + msg_marker}, tok["active"])
 expect(st, raw, 201, None, "message to old400")
-doc_marker = "verify-retdoc-%s" % RUN
+doc_marker = "verify-retdoc-%s" % secrets.token_hex(6)
 st, raw = call("POST", "/api/me/id-documents", {"file_name": "id.ppm", "content_b64": base64.b64encode(make_ppm(doc_marker)).decode()}, tok["old400"])
 expect(st, raw, 201, None, "old400 upload")
 st, raw = call("POST", "/api/password-reset/request", {"email": u["old366"]["email"]})
