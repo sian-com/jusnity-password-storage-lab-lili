@@ -24,6 +24,12 @@ def _inside_root(path: str | os.PathLike | None) -> pathlib.Path | None:
     return p if p == root or root in p.parents else None
 
 
+def safe_existing_file(path: str | os.PathLike | None) -> pathlib.Path | None:
+    """UPLOAD_ROOT 配下に収まる実在ファイルのみを返す（境界外パスへの逸脱を防ぐ）。"""
+    p = _inside_root(path)
+    return p if p is not None and p.is_file() else None
+
+
 def remove_document_files(doc_id: int, *recorded_paths: str | None) -> int:
     """書類1件に関わるファイル（元の画像と派生物）をすべて消す。消した数を返す。"""
     name = f"doc-{doc_id:04d}.ppm"

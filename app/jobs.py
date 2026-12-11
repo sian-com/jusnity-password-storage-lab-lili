@@ -23,20 +23,32 @@ def purge_withdrawn(conn) -> dict:
         "AND withdrawn_at IS NOT NULL AND withdrawn_at <= now() - %s::interval ORDER BY member_id",
         (RETENTION,),
     ).fetchall()
+    purged = 0
     files = 0
     for member_id, email in members:
+        docs = []
+        deleted = 0
         with conn.transaction():
-            for doc_id, orig, thumb in conn.execute(
+            docs = conn.execute(
                 "SELECT doc_id, original_path, thumb_path FROM id_documents WHERE member_id = %s", (member_id,)
-            ).fetchall():
-                files += docstore.remove_document_files(doc_id, orig, thumb)
-            conn.execute("DELETE FROM mail_outbox WHERE to_email = %s", (email,))
+            ).fetchall()
             # sessions・password_resets・messages・id_documents は外部キーの ON DELETE CASCADE で一緒に消える
-            conn.execute("DELETE FROM members WHERE member_id = %s", (member_id,))
+            deleted = conn.execute(
+                "DELETE FROM members WHERE member_id = %s AND status = 'withdrawn' "
+                "AND withdrawn_at IS NOT NULL AND withdrawn_at <= now() - %s::interval",
+                (member_id, RETENTION),
+            ).rowcount
+            if deleted == 1:
+                conn.execute("DELETE FROM mail_outbox WHERE to_email = %s", (email,))
+        # DB コミット後にファイルを消す（DB 削除失敗時のロールバックと不整合にならないようにする）
+        if deleted == 1:
+            purged += 1
+            for doc_id, orig, thumb in docs:
+                files += docstore.remove_document_files(doc_id, orig, thumb)
     undated = conn.execute(
         "SELECT count(*) FROM members WHERE status = 'withdrawn' AND withdrawn_at IS NULL"
     ).fetchone()[0]
-    return {"withdrawn_members_purged": len(members), "document_files_removed": files,
+    return {"withdrawn_members_purged": purged, "document_files_removed": files,
             "withdrawn_without_date_kept": undated}
 
 

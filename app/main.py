@@ -4,7 +4,6 @@ import contextlib
 import hashlib
 import hmac
 import os
-import pathlib
 import secrets
 import struct
 import threading
@@ -41,8 +40,10 @@ async def lifespan(_app):
 
 
 # 層3：保守用ツール（/lab-tools）は撤去した。API の自動ドキュメントも出さない
+# 教材用の単一ワーカー構成のため、管理者セッションと TOTP リプレイ防止状態はプロセス内メモリで保持する
 app = FastAPI(title="lab member portal", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 ADMIN_SESSIONS: dict[str, float] = {}
+_ADMIN_SESSIONS_LOCK = threading.Lock()
 _TOTP_LOCK = threading.Lock()
 _TOTP_LAST_COUNTER = -1
 
@@ -147,6 +148,9 @@ def register(body: RegisterIn):
 
 @app.post("/api/login")
 def login(body: LoginIn):
+    if len(body.password) > passwords.MAX_PASSWORD_LENGTH:
+        passwords.burn_time("overlong-password")
+        raise HTTPException(401, "invalid_credentials")
     with db() as conn:
         row = conn.execute(
             "SELECT member_id, password_hash FROM members WHERE email = %s AND status = 'active'",
@@ -299,10 +303,11 @@ def get_document(doc_id: int, authorization: str | None = Header(default=None)):
             "SELECT original_path FROM id_documents WHERE doc_id = %s AND member_id = %s AND status <> 'deleted'",
             (doc_id, member_id),
         ).fetchone()
-    if not row or not row[0] or not pathlib.Path(row[0]).is_file():
+    file_path = docstore.safe_existing_file(row[0]) if row else None
+    if not file_path:
         raise HTTPException(404, "not_found")
-    return Response(pathlib.Path(row[0]).read_bytes(), media_type="application/octet-stream",
-                    headers={"Cache-Control": "no-store"})
+    return Response(file_path.read_bytes(), media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.delete("/api/me/id-documents/{doc_id}")
@@ -348,10 +353,19 @@ def check_admin_otp(otp: str | None) -> bool:
     return False
 
 
+def _prune_admin_sessions(now: float) -> None:
+    expired = [k for k, exp in ADMIN_SESSIONS.items() if exp < now]
+    for k in expired:
+        ADMIN_SESSIONS.pop(k, None)
+
+
 def require_admin(authorization: str | None) -> None:
     token = bearer(authorization)
-    expires = ADMIN_SESSIONS.get(token)
-    if not expires or expires < time.time():
+    now = time.time()
+    with _ADMIN_SESSIONS_LOCK:
+        _prune_admin_sessions(now)
+        expires = ADMIN_SESSIONS.get(token)
+    if not expires or expires < now:
         raise HTTPException(401, "authentication_required")
 
 
@@ -362,7 +376,10 @@ def admin_login(body: AdminLoginIn):
     if not password_ok or not check_admin_otp(body.otp):
         raise HTTPException(401, "invalid_credentials")
     token = secrets.token_urlsafe(24)
-    ADMIN_SESSIONS[token] = time.time() + 1800
+    now = time.time()
+    with _ADMIN_SESSIONS_LOCK:
+        _prune_admin_sessions(now)
+        ADMIN_SESSIONS[token] = now + 1800
     return {"token": token}
 
 
@@ -387,10 +404,11 @@ def admin_document_file(doc_id: int, authorization: str | None = Header(default=
         row = conn.execute(
             "SELECT original_path FROM id_documents WHERE doc_id = %s AND status <> 'deleted'", (doc_id,)
         ).fetchone()
-    if not row or not row[0] or not pathlib.Path(row[0]).is_file():
+    file_path = docstore.safe_existing_file(row[0]) if row else None
+    if not file_path:
         raise HTTPException(404, "not_found")
-    return Response(pathlib.Path(row[0]).read_bytes(), media_type="application/octet-stream",
-                    headers={"Cache-Control": "no-store"})
+    return Response(file_path.read_bytes(), media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.post("/admin/api/documents/{doc_id}/approve")

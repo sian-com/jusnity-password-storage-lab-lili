@@ -2,6 +2,7 @@
 # solution ブランチ（多層修正済み）を、層ごとに独立して確かめる。
 # どの層の修正を1つ戻しても、その層の検査で終了コード 1 になる。正常系（登録・ログイン・再設定・
 # 書類の閲覧・管理画面・利用中の会員）が壊れていないことも同時に確かめる。
+# 注：層3は同一30秒窓のTOTP再利用を拒否するため、コンテナ再起動なしで30秒以内に連続再実行すると失敗する。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -143,7 +144,7 @@ def make_ppm(ref, w=640, h=480):
 
 
 def register(tag, password=None):
-    pw = password or ("Lab-" + secrets.token_urlsafe(12))
+    pw = password or ("Lab9-" + secrets.token_urlsafe(12))
     email = "verify-%s-%s@example.invalid" % (tag, RUN)
     st, raw = call("POST", "/api/register", {"email": email, "password": pw, "display_name": "検証 %s %s" % (tag, RUN)})
     if st != 201:
@@ -175,13 +176,15 @@ import os, sys
 sys.path.insert(0, os.environ["LAB_VERIFY_LIB"])
 from labcheck import *
 
-pw = "Lab-" + secrets.token_urlsafe(12)
+pw = "Lab9-" + secrets.token_urlsafe(12)
 u1 = register("pw1", pw)
 u2 = register("pw2", pw)
 login(u1["email"], pw, "login u1")
 login(u2["email"], pw, "login u2")
 st, raw = call("POST", "/api/login", {"email": u1["email"], "password": pw + "x"})
 expect(st, raw, 401, "invalid_credentials", "wrong password")
+st, raw = call("POST", "/api/login", {"email": u1["email"], "password": "A" * 200})
+expect(st, raw, 401, "invalid_credentials", "overlong password")
 st, raw = call("POST", "/api/login", {"email": "nobody-%s@example.invalid" % RUN, "password": pw})
 expect(st, raw, 401, "invalid_credentials", "unknown member (same response as wrong password)")
 
@@ -242,11 +245,11 @@ if not m:
 code = m.group(1)
 st, raw = call("POST", "/api/password-reset/confirm", {"token": code, "new_password": "short1"})
 expect(st, raw, 400, "weak_password:too_short", "reset with a short password")
-new_pw = "Lab-" + secrets.token_urlsafe(12)
+new_pw = "Lab9-" + secrets.token_urlsafe(12)
 st, raw = call("POST", "/api/password-reset/confirm", {"token": code, "new_password": new_pw})
 expect(st, raw, 200, None, "reset confirm")
 login("taro.yamada@example.invalid", new_pw, "login after reset")
-st, raw = call("POST", "/api/password-reset/confirm", {"token": code, "new_password": "Lab-" + secrets.token_urlsafe(12)})
+st, raw = call("POST", "/api/password-reset/confirm", {"token": code, "new_password": "Lab9-" + secrets.token_urlsafe(12)})
 expect(st, raw, 400, "invalid_or_expired_token", "reset code reuse")
 if not fmt.match(psql("SELECT password_hash FROM members WHERE member_id = 1")):
     fail("reset password is not stored as scrypt")

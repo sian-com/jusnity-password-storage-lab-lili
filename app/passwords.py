@@ -13,6 +13,7 @@ import re
 LN, R, P = 17, 8, 1
 DKLEN = 32
 MAXMEM = 256 * 1024 * 1024
+MAX_PASSWORD_LENGTH = 128
 _FORMAT = re.compile(r"^\$scrypt\$ln=(\d+),r=(\d+),p=(\d+)\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$")
 
 # 推測されやすいパスワードの例（教材用の最小限の一覧。実運用では漏えい済みパスワードの一覧なども使う）
@@ -40,6 +41,8 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, stored: str | None) -> bool:
+    if len(password) > MAX_PASSWORD_LENGTH:
+        return False
     m = _FORMAT.match(stored or "")
     if not m:
         return False
@@ -58,14 +61,14 @@ def burn_time(password: str) -> None:
     global _DUMMY
     if _DUMMY is None:
         _DUMMY = hash_password("lab-dummy-password")
-    verify_password(password, _DUMMY)
+    verify_password(password[:MAX_PASSWORD_LENGTH], _DUMMY)
 
 
 def password_problem(password: str, email: str) -> str | None:
     """パスワードのルール（8文字以上・128文字以下・推測されやすいものの禁止）。問題がなければ None。"""
     if len(password) < 8:
         return "too_short"
-    if len(password) > 128:
+    if len(password) > MAX_PASSWORD_LENGTH:
         return "too_long"
     lowered = password.lower()
     if lowered in COMMON_PASSWORDS or lowered == email.split("@", 1)[0].lower():
