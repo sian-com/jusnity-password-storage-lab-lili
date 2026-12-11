@@ -1,5 +1,5 @@
 -- 教材用の架空データです（実在の人物・組織・サービスとは関係ありません）。
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- solution：パスワードは一方向ハッシュで保存するため、暗号化用の拡張（pgcrypto）は使わない。
 
 CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass';
 
@@ -11,8 +11,8 @@ CREATE TABLE members (
   area          text,
   birth_date    date,
   contact_phone text,
-  -- パスワードは鍵で暗号化して保存する（アプリが鍵で元に戻して照合する）
-  password_enc  bytea,
+  -- パスワードはソルト付きの一方向ハッシュ（scrypt）で保存する。NULL は無効化済み（再設定が必要）
+  password_hash text,
   status        text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'withdrawn')),
   withdrawn_at  timestamptz,
   created_at    timestamptz NOT NULL DEFAULT now()
@@ -59,15 +59,16 @@ CREATE TABLE id_documents (
   deleted_at    timestamptz
 );
 
-INSERT INTO members (member_id, email, display_name, prefecture, area, birth_date, contact_phone, password_enc, status, withdrawn_at) VALUES
+-- 旧方式で暗号化していたパスワードは移行せず、全会員分を無効化した（password_hash = NULL。再設定で新方式になる）
+INSERT INTO members (member_id, email, display_name, prefecture, area, birth_date, contact_phone, password_hash, status, withdrawn_at) VALUES
   (1, 'taro.yamada@example.invalid',   '山田 太郎', '東京都', '東京都サンプル区', '1990-04-01', '090-0000-0011',
-      pgp_sym_encrypt('Sample-Pass-0001', 'demo_pw_enc_key_change_me'), 'active', NULL),
+      NULL, 'active', NULL),
   (2, 'hanako.sato@example.invalid',   '佐藤 花子', '東京都', '東京都サンプル区', '1993-11-02', '090-0000-0022',
-      pgp_sym_encrypt('Sample-Pass-0002', 'demo_pw_enc_key_change_me'), 'active', NULL),
+      NULL, 'active', NULL),
   (3, 'ichiro.suzuki@example.invalid', '鈴木 一郎', '東京都', '東京都サンプル区', '1985-07-15', '090-0000-0033',
-      pgp_sym_encrypt('Sample-Pass-0003', 'demo_pw_enc_key_change_me'), 'withdrawn', now() - interval '400 days'),
+      NULL, 'withdrawn', now() - interval '400 days'),
   (4, 'misaki.ito@example.invalid',    '伊藤 美咲', '東京都', '東京都サンプル区', '1998-02-20', '090-0000-0044',
-      pgp_sym_encrypt('Sample-Pass-0004', 'demo_pw_enc_key_change_me'), 'withdrawn', now() - interval '30 days');
+      NULL, 'withdrawn', now() - interval '30 days');
 SELECT setval('members_member_id_seq', 100);
 
 INSERT INTO messages (sender_id, recipient_id, body) VALUES

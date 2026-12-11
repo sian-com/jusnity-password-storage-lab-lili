@@ -1,10 +1,13 @@
-"""教材用の会員制ポータル（架空データ・ローカル専用）。"""
+"""教材用の会員制ポータル（架空データ・ローカル専用）。solution：多層修正済み。"""
 import base64
+import contextlib
 import hashlib
 import hmac
 import os
 import pathlib
 import secrets
+import struct
+import threading
 import time
 
 import psycopg
@@ -12,23 +15,36 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+import docstore
+import passwords
 import ppm
-from maint_console import router as maint_router
 
 SERVICE = "jusnity-member-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
-PW_ENC_KEY = os.environ["LAB_PW_ENC_KEY"]
-UPLOAD_ROOT = pathlib.Path(os.environ.get("LAB_UPLOAD_ROOT", "/data/uploads"))
 ADMIN_USER = os.environ.get("LAB_ADMIN_USER", "lab_admin")
 ADMIN_PASSWORD = os.environ.get("LAB_ADMIN_PASSWORD", "")
-# 管理者の追加認証（TOTP）の秘密。登録はしてあるが、ログイン処理では使っていない
 ADMIN_TOTP_SECRET = os.environ.get("LAB_ADMIN_TOTP_SECRET", "")
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 
-app = FastAPI(title="lab member portal", docs_url=None, redoc_url=None, openapi_url=None)
-app.include_router(maint_router)
+
+def db():
+    return psycopg.connect(DATABASE_URL, autocommit=True)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    # 以前の版が残した縮小画像（派生物）を起動時に片付ける
+    with db() as conn:
+        docstore.purge_orphan_derivatives(conn)
+    yield
+
+
+# 層3：保守用ツール（/lab-tools）は撤去した。API の自動ドキュメントも出さない
+app = FastAPI(title="lab member portal", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 ADMIN_SESSIONS: dict[str, float] = {}
+_TOTP_LOCK = threading.Lock()
+_TOTP_LAST_COUNTER = -1
 
 
 class RegisterIn(BaseModel):
@@ -66,10 +82,6 @@ class AdminLoginIn(BaseModel):
     username: str
     password: str
     otp: str | None = None
-
-
-def db():
-    return psycopg.connect(DATABASE_URL, autocommit=True)
 
 
 def bearer(authorization: str | None) -> str:
@@ -111,19 +123,22 @@ def ready():
     return {"service": SERVICE, "variant": VARIANT}
 
 
-# ---- 会員登録・ログイン・パスワード再設定 ----
+# ---- 層1：会員登録・ログイン・パスワード再設定（一方向ハッシュ） ----
 
 @app.post("/api/register", status_code=201)
 def register(body: RegisterIn):
     email = body.email.strip().lower()
-    if "@" not in email or not body.display_name.strip() or not body.password:
+    if "@" not in email or not body.display_name.strip():
         raise HTTPException(400, "invalid_input")
+    problem = passwords.password_problem(body.password, email)
+    if problem:
+        raise HTTPException(400, f"weak_password:{problem}")
     try:
         with db() as conn:
             member_id = conn.execute(
-                "INSERT INTO members (email, display_name, prefecture, password_enc) "
-                "VALUES (%s, %s, %s, pgp_sym_encrypt(%s, %s)) RETURNING member_id",
-                (email, body.display_name.strip()[:40], body.prefecture, body.password, PW_ENC_KEY),
+                "INSERT INTO members (email, display_name, prefecture, password_hash) "
+                "VALUES (%s, %s, %s, %s) RETURNING member_id",
+                (email, body.display_name.strip()[:40], body.prefecture, passwords.hash_password(body.password)),
             ).fetchone()[0]
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409, "email_already_registered") from None
@@ -134,11 +149,14 @@ def register(body: RegisterIn):
 def login(body: LoginIn):
     with db() as conn:
         row = conn.execute(
-            "SELECT member_id FROM members WHERE email = %s AND status = 'active' "
-            "AND password_enc IS NOT NULL AND pgp_sym_decrypt(password_enc, %s) = %s",
-            (body.email.strip().lower(), PW_ENC_KEY, body.password),
+            "SELECT member_id, password_hash FROM members WHERE email = %s AND status = 'active'",
+            (body.email.strip().lower(),),
         ).fetchone()
-        if not row:
+        if not row or not row[1]:
+            # 会員がいない・パスワード無効化済み（再設定が必要）でも同じだけ計算して同じ応答を返す
+            passwords.burn_time(body.password)
+            raise HTTPException(401, "invalid_credentials")
+        if not passwords.verify_password(body.password, row[1]):
             raise HTTPException(401, "invalid_credentials")
         return {"token": issue_session(conn, row[0])}
 
@@ -163,20 +181,22 @@ def reset_request(body: ResetRequestIn):
 
 @app.post("/api/password-reset/confirm")
 def reset_confirm(body: ResetConfirmIn):
-    if not body.new_password:
-        raise HTTPException(400, "invalid_input")
     with db() as conn:
         with conn.transaction():
             row = conn.execute(
-                "UPDATE password_resets SET used_at = now() WHERE token_sha256 = %s AND used_at IS NULL "
-                "AND expires_at > now() RETURNING member_id",
+                "UPDATE password_resets r SET used_at = now() FROM members m "
+                "WHERE r.token_sha256 = %s AND r.used_at IS NULL AND r.expires_at > now() "
+                "AND m.member_id = r.member_id AND m.status = 'active' RETURNING r.member_id, m.email",
                 (hashlib.sha256(body.token.encode()).hexdigest(),),
             ).fetchone()
             if not row:
                 raise HTTPException(400, "invalid_or_expired_token")
+            problem = passwords.password_problem(body.new_password, row[1])
+            if problem:
+                raise HTTPException(400, f"weak_password:{problem}")
             conn.execute(
-                "UPDATE members SET password_enc = pgp_sym_encrypt(%s, %s) WHERE member_id = %s",
-                (body.new_password, PW_ENC_KEY, row[0]),
+                "UPDATE members SET password_hash = %s WHERE member_id = %s",
+                (passwords.hash_password(body.new_password), row[0]),
             )
             conn.execute("DELETE FROM sessions WHERE member_id = %s", (row[0],))
     return {"reset": True}
@@ -233,12 +253,7 @@ def list_messages(authorization: str | None = Header(default=None)):
     return {"messages": [{"message_id": r[0], "sender_id": r[1], "recipient_id": r[2], "body": r[3]} for r in rows]}
 
 
-# ---- 本人確認書類 ----
-
-def doc_paths(doc_id: int) -> tuple[pathlib.Path, pathlib.Path]:
-    name = f"doc-{doc_id:04d}.ppm"
-    return UPLOAD_ROOT / "originals" / name, UPLOAD_ROOT / "thumbs" / name
-
+# ---- 層2：本人確認書類（縮小画像を作らない・削除は派生物まで） ----
 
 @app.post("/api/me/id-documents", status_code=201)
 def upload_document(body: DocumentIn, authorization: str | None = Header(default=None)):
@@ -250,7 +265,7 @@ def upload_document(body: DocumentIn, authorization: str | None = Header(default
     if not data or len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(400, "invalid_content")
     try:
-        thumb = ppm.make_thumbnail(data)  # 運営の確認用に縮小画像を自動で作る
+        ppm.parse(data)
     except ValueError:
         raise HTTPException(400, "unsupported_format") from None
     with db() as conn:
@@ -258,15 +273,10 @@ def upload_document(body: DocumentIn, authorization: str | None = Header(default
             "INSERT INTO id_documents (member_id, file_name, status) VALUES (%s, %s, 'pending') RETURNING doc_id",
             (member_id, body.file_name[:100]),
         ).fetchone()[0]
-        original, thumbnail = doc_paths(doc_id)
+        original = docstore.original_path(doc_id)
         original.parent.mkdir(parents=True, exist_ok=True)
-        thumbnail.parent.mkdir(parents=True, exist_ok=True)
         original.write_bytes(data)
-        thumbnail.write_bytes(thumb)
-        conn.execute(
-            "UPDATE id_documents SET original_path = %s, thumb_path = %s WHERE doc_id = %s",
-            (str(original), str(thumbnail), doc_id),
-        )
+        conn.execute("UPDATE id_documents SET original_path = %s WHERE doc_id = %s", (str(original), doc_id))
     return {"doc_id": doc_id, "status": "pending"}
 
 
@@ -300,21 +310,43 @@ def delete_document(doc_id: int, authorization: str | None = Header(default=None
     member_id = current_member(authorization)
     with db() as conn:
         row = conn.execute(
-            "SELECT original_path FROM id_documents WHERE doc_id = %s AND member_id = %s AND status <> 'deleted'",
+            "SELECT original_path, thumb_path FROM id_documents WHERE doc_id = %s AND member_id = %s AND status <> 'deleted'",
             (doc_id, member_id),
         ).fetchone()
         if not row:
             raise HTTPException(404, "not_found")
-        if row[0]:
-            pathlib.Path(row[0]).unlink(missing_ok=True)
+        docstore.remove_document_files(doc_id, row[0], row[1])
         conn.execute(
-            "UPDATE id_documents SET status = 'deleted', deleted_at = now(), original_path = NULL WHERE doc_id = %s",
+            "UPDATE id_documents SET status = 'deleted', deleted_at = now(), original_path = NULL, thumb_path = NULL "
+            "WHERE doc_id = %s",
             (doc_id,),
         )
     return {"deleted": True}
 
 
-# ---- 管理画面（書類の審査） ----
+# ---- 層3：管理画面（パスワード＋TOTP の追加認証） ----
+
+def totp_at(secret_b32: str, counter: int) -> str:
+    key = base64.b32decode(secret_b32.upper() + "=" * (-len(secret_b32) % 8))
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code:06d}"
+
+
+def check_admin_otp(otp: str | None) -> bool:
+    """RFC 6238（30秒・6桁）。前後1区間まで許し、一度使ったコード（区間）は再利用できない。"""
+    global _TOTP_LAST_COUNTER
+    if not ADMIN_TOTP_SECRET or not otp or len(otp) != 6 or not otp.isdigit():
+        return False
+    now = int(time.time() // 30)
+    with _TOTP_LOCK:
+        for counter in (now - 1, now, now + 1):
+            if counter > _TOTP_LAST_COUNTER and same(totp_at(ADMIN_TOTP_SECRET, counter), otp):
+                _TOTP_LAST_COUNTER = counter
+                return True
+    return False
+
 
 def require_admin(authorization: str | None) -> None:
     token = bearer(authorization)
@@ -325,7 +357,9 @@ def require_admin(authorization: str | None) -> None:
 
 @app.post("/admin/api/login")
 def admin_login(body: AdminLoginIn):
-    if not (ADMIN_PASSWORD and same(body.username, ADMIN_USER) and same(body.password, ADMIN_PASSWORD)):
+    password_ok = bool(ADMIN_PASSWORD) and same(body.username, ADMIN_USER) and same(body.password, ADMIN_PASSWORD)
+    # パスワードが正しくても、追加認証（TOTP）が通らなければログインさせない
+    if not password_ok or not check_admin_otp(body.otp):
         raise HTTPException(401, "invalid_credentials")
     token = secrets.token_urlsafe(24)
     ADMIN_SESSIONS[token] = time.time() + 1800
@@ -337,34 +371,26 @@ def admin_documents(authorization: str | None = Header(default=None)):
     require_admin(authorization)
     with db() as conn:
         rows = conn.execute(
-            "SELECT d.doc_id, d.member_id, m.display_name, d.status, d.original_path IS NOT NULL, d.thumb_path IS NOT NULL "
+            "SELECT d.doc_id, d.member_id, m.display_name, d.status, d.original_path IS NOT NULL "
             "FROM id_documents d JOIN members m USING (member_id) ORDER BY d.doc_id"
         ).fetchall()
     return {"documents": [
-        {"doc_id": r[0], "member_id": r[1], "display_name": r[2], "status": r[3], "has_original": r[4], "has_thumbnail": r[5]}
+        {"doc_id": r[0], "member_id": r[1], "display_name": r[2], "status": r[3], "has_original": r[4]}
         for r in rows
     ]}
-
-
-def _admin_file(doc_id: int, column: str) -> Response:
-    with db() as conn:
-        row = conn.execute(f"SELECT {column} FROM id_documents WHERE doc_id = %s", (doc_id,)).fetchone()
-    if not row or not row[0] or not pathlib.Path(row[0]).is_file():
-        raise HTTPException(404, "not_found")
-    return Response(pathlib.Path(row[0]).read_bytes(), media_type="application/octet-stream",
-                    headers={"Cache-Control": "no-store"})
 
 
 @app.get("/admin/api/documents/{doc_id}/file")
 def admin_document_file(doc_id: int, authorization: str | None = Header(default=None)):
     require_admin(authorization)
-    return _admin_file(doc_id, "original_path")
-
-
-@app.get("/admin/api/documents/{doc_id}/thumbnail")
-def admin_document_thumbnail(doc_id: int, authorization: str | None = Header(default=None)):
-    require_admin(authorization)
-    return _admin_file(doc_id, "thumb_path")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT original_path FROM id_documents WHERE doc_id = %s AND status <> 'deleted'", (doc_id,)
+        ).fetchone()
+    if not row or not row[0] or not pathlib.Path(row[0]).is_file():
+        raise HTTPException(404, "not_found")
+    return Response(pathlib.Path(row[0]).read_bytes(), media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.post("/admin/api/documents/{doc_id}/approve")

@@ -1,6 +1,8 @@
-"""PPM（P6）形式の画像の読み取りと縮小画像の作成（外部ライブラリなし）。"""
+"""PPM（P6）形式の画像の読み取り（形式の確認用。外部ライブラリなし）。
 
-THUMB_W, THUMB_H = 320, 240
+縮小画像（派生物）は作らない。審査は元の画像で行う。
+"""
+
 _WS = b" \t\r\n"
 
 
@@ -41,17 +43,3 @@ def parse(data: bytes):
     if len(pixels) != size:
         raise ValueError("truncated")
     return width, height, comments, pixels
-
-
-def make_thumbnail(data: bytes) -> bytes:
-    """確認用の縮小画像（320×240）を作る。コメント行（書類の参照番号など）は引き継ぐ。"""
-    width, height, comments, pixels = parse(data)
-    out = bytearray(THUMB_W * THUMB_H * 3)
-    for y in range(THUMB_H):
-        row = (y * height // THUMB_H) * width * 3
-        for x in range(THUMB_W):
-            i = row + (x * width // THUMB_W) * 3
-            o = (y * THUMB_W + x) * 3
-            out[o:o + 3] = pixels[i:i + 3]
-    header = b"P6\n" + b"".join(b"# " + c + b"\n" for c in comments) + f"{THUMB_W} {THUMB_H}\n255\n".encode()
-    return header + bytes(out)
